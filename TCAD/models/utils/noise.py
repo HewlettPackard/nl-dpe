@@ -118,7 +118,7 @@ class DPENoise(torch.nn.Module):
         return w
 
 
-def get_th_from_g(g):
+def get_th_from_g(g, v_min, v_max):
     # g should be given in uS
     # given a programmed conductance g returns the corresponging DL threshold voltage
     a = 0.50070001310524
@@ -127,7 +127,7 @@ def get_th_from_g(g):
 
     safe_input = torch.clamp(g, min=1e-19)
     v_th = torch.exp(a*torch.log(safe_input)+b)+c
-    return torch.clamp(v_th, min=0.6, max=1)
+    return torch.clamp(v_th, min=v_min, max=v_max)
 
 
 def get_g_from_th(v_th):
@@ -141,7 +141,7 @@ def get_g_from_th(v_th):
 
 
 class ACAMNoise(torch.nn.Module):
-    def __init__(self, acam_g_min, acam_g_max, std_scale, l, h, stuck_fault=False, stuck_mean=0.04, valid_rows=None):
+    def __init__(self, acam_g_min, acam_g_max, std_scale, l, h, stuck_fault=False, stuck_mean=0.04, valid_rows=None, v_min=0.4, v_max=1.7):
         super().__init__()
 
         self.acam_g_min = acam_g_min
@@ -178,9 +178,12 @@ class ACAMNoise(torch.nn.Module):
             for i in range(len(l)):
                 stuck_mask = torch.empty_like(l[i].acam_weight[:, 0], dtype=torch.bool, device=l[i].acam_weight.device)
                 self.stuck_mask.append(stuck_mask)
+
+        self.v_min = v_min
+        self.v_max = v_max
                     
-        self.v_dl_min = get_th_from_g(torch.tensor(self.acam_g_min))
-        self.v_dl_max = get_th_from_g(torch.tensor(self.acam_g_max))
+        self.v_dl_min = get_th_from_g(torch.tensor(self.acam_g_min), self.v_min, self.v_max)
+        self.v_dl_max = get_th_from_g(torch.tensor(self.acam_g_max), self.v_min, self.v_max)
 
         low_min = torch.tensor(100000.0)
         low_max = torch.tensor(-100000.0)
@@ -215,6 +218,18 @@ class ACAMNoise(torch.nn.Module):
             self.dist_write_high.append(TensorBuffer(torch.normal(mean=0.0, std=1.0, size=h[i].size())))
             self.dist_read_high.append(TensorBuffer(torch.normal(mean=0.0, std=1.0, size=h[i].size())))
 
+    def clip_input(self, x):
+        sign = torch.sign(x)
+        ax = x.abs()
+
+        v_low = torch.clamp(ax * self.low_scaled.acam_weight + self.low_bias.acam_weight, min=self.v_min, max=self.v_max)
+        x_low = sign * (v_low - self.low_bias.acam_weight) / self.low_scaled.acam_weight
+
+        v_high = torch.clamp(ax * self.high_scaled.acam_weight + self.high_bias.acam_weight, min=self.v_min, max=self.v_max)
+        x_high = sign * (v_high - self.high_bias.acam_weight) / self.high_scaled.acam_weight
+
+        return x_low, x_high
+
     def forward(self, l, h):
         noise_l = []
         for i in range(len(l)):
@@ -232,12 +247,13 @@ class ACAMNoise(torch.nn.Module):
             g_low_target_read_noise = read_noise(g_low_prog, self.training, self.dist_read_low[i].tensor, self.std_scale)
             g_low = g_low_prog + g_low_target_read_noise
 
-            th_low = get_th_from_g(g_low)
+            th_low = get_th_from_g(g_low, self.v_min, self.v_max)
             th_low_scaled = (th_low - self.low_bias.acam_weight) / self.low_scaled.acam_weight
 
             th_low_scaled = th_low_scaled * sign
             th_low_scaled[torch.isnan(th_low_scaled)] = float('-inf')
-            th_low_scaled[self.stuck_mask[i]] = float('inf')
+            if self.stuck_fault:
+                th_low_scaled[self.stuck_mask[i]] = float('inf')
             noise_l.append(th_low_scaled)
 
         noise_h = []
@@ -256,12 +272,13 @@ class ACAMNoise(torch.nn.Module):
             g_high_target_read_noise = read_noise(g_high_prog, self.training, self.dist_read_high[i].tensor, self.std_scale)
             g_high = g_high_prog + g_high_target_read_noise
 
-            th_high = get_th_from_g(g_high)       
+            th_high = get_th_from_g(g_high, self.v_min, self.v_max)
             th_high_scaled = (th_high - self.high_bias.acam_weight) / self.high_scaled.acam_weight
 
             th_high_scaled = th_high_scaled * sign
             th_high_scaled[torch.isnan(th_high_scaled)] = float('inf')
-            th_high_scaled[self.stuck_mask[i]] = float('-inf')
+            if self.stuck_fault:
+                th_high_scaled[self.stuck_mask[i]] = float('-inf')
             noise_h.append(th_high_scaled)
 
         return noise_l, noise_h

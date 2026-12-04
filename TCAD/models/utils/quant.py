@@ -211,6 +211,13 @@ class AsymmetricStatMovingQuantizer(nn.Module):
         self.warmup = True
         self.train_override = None
         self.moving_min_max = False
+        # Opt-in (default off): when True, calibration still collects running min/max but
+        # passes the un-quantized (FP) activation forward instead of the quantized one, so
+        # quantization error is not fed into the next layer. Needed only by architectures
+        # without normalization between residual layers (e.g. MobileBERT's no_norm), where
+        # the quantize-forward feedback otherwise makes deep-layer ranges explode. Default
+        # False keeps every other model on the exact original quantize-forward path.
+        self.observe_only = False
 
     def forward(self, input: Tensor, attention_mask: Tensor = None, mode: str = "both") -> Tensor:
         training = False
@@ -248,6 +255,8 @@ class AsymmetricStatMovingQuantizer(nn.Module):
             self.x_max = self.x_max.reshape(1)
             self.scale = self.scale.reshape(1)
             self.zero = self.zero.reshape(1)
+        if training and self.observe_only:  # See the comments for observe_only, only used for specific models that require fp output during calibration.
+            return input
         if mode == "quant":
             y = torch.clamp(round_ste.apply(input / self.scale + self.zero), min=self.quant_min, max=self.quant_max).to(input.dtype)
         elif mode == "dequant":

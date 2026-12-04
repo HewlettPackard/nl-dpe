@@ -129,12 +129,18 @@ def preprocess_validation_examples(examples, tokenizer, max_length, stride):
     return inputs
 
 
-def get_bert_model_for_squad():
-    model_checkpoint = 'csarron/bert-base-uncased-squad-v1'
+def get_bert_model_for_squad(model_type):
+    task_to_weights = {
+        "bert_large": ["weights/squad_bert_large/fp_checkpoint.th", 'neuralmagic/bert-large-uncased-finetuned-squadv1'],
+        "bert_base": ['', 'csarron/bert-base-uncased-squad-v1'],
+        "bert_tiny": ['', 'anas-awadalla/bert-tiny-finetuned-squad'],
+    }
 
-    config = AutoConfig.from_pretrained(model_checkpoint)
-    tokenizer = AutoTokenizer.from_pretrained(model_checkpoint)
-    pretrained_model = AutoModelForQuestionAnswering.from_pretrained(model_checkpoint)
+    config = AutoConfig.from_pretrained(task_to_weights[model_type][1])
+    tokenizer = AutoTokenizer.from_pretrained(task_to_weights[model_type][1])
+    pretrained_model = AutoModelForQuestionAnswering.from_pretrained(task_to_weights[model_type][1])
+    if task_to_weights[model_type][0]:
+        pretrained_model.load_state_dict(torch.load(task_to_weights[model_type][0]), strict=True)
     model = BertForQuestionAnswering(config=config)
     model.load_state_dict(pretrained_model.state_dict(), strict=True)
 
@@ -157,7 +163,7 @@ def get_bert_model_for_squad():
     eval_dataset = validation_dataset.remove_columns(["example_id", "offset_mapping"])
     eval_dataset.set_format("torch")
 
-    metric = evaluate.load('evaluate/metrics/squad/squad.py')
+    metric = evaluate.load('squad')
 
     return model, raw_datasets, validation_dataset, train_dataset, eval_dataset, tokenizer, default_data_collator, metric
 

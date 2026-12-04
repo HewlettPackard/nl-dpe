@@ -24,6 +24,7 @@ from .efficientnet_v2 import get_efficientnet_v2
 from .efficientnet import EfficientNetB0
 from .resnet9 import resnet9
 from .resnet import resnet18, resnet34, resnet50
+from .resnet32 import resnet32
 from .senet import SENet18
 from .vgg import vgg11_bn, vgg13_bn, vgg16_bn, vgg19_bn
 
@@ -43,6 +44,8 @@ def get_cifar10_model(mode_name, pretrained=True, dropout=None):
         model = resnet9(pretrained)
     elif mode_name == 'resnet18':
         model = resnet18(pretrained)
+    elif mode_name == 'resnet32':
+        model = resnet32(pretrained)
     elif mode_name == 'resnet34':
         model = resnet34(pretrained)
     elif mode_name == 'resnet50':
