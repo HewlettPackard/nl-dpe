@@ -18,7 +18,6 @@
 
 Code and pretrained weights from torchvision
 '''
-from functools import partial
 from typing import Any, Callable, List, Optional, Type, Union
 
 import torch

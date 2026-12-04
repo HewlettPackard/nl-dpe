@@ -160,23 +160,49 @@ def finetune_tree(tree_dir, infinity, acam_g_min, acam_g_max, std_scale, stuck_f
         model.output_quant.zero = torch.tensor([zero])
         model.output_quant.train_override = False
 
+        # The ACAMNoise calibration tensors (low/high scale & bias) are nn.Parameters, but they are
+        # recomputed from scratch from the thresholds at inference time and never saved. Training them
+        # would only steal gradient from the thresholds and create a train/inference mismatch, so we
+        # freeze them and optimize ONLY the decision-tree thresholds.
+        threshold_params = []
+        for i in range(model.actbitW):
+            threshold_params.append(model.weight_low[i].acam_weight)
+            threshold_params.append(model.weight_high[i].acam_weight)
+        threshold_ids = {id(p) for p in threshold_params}
+        for p in model.parameters():
+            if id(p) not in threshold_ids:
+                p.requires_grad_(False)
+
         criterion = nn.MSELoss()
-        optimizer = optim.Adam(model.parameters(), lr=lr)
+        optimizer = optim.Adam(threshold_params, lr=lr)
         #optimizer = optim.SGD(model.parameters(), lr=lr, momentum=momentum, weight_decay=weight_decay)
-        scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=epochs*len(train_data)/batch_size)
+        scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=epochs * len(train_loader))
 
         print('======================================', module_fullname, func_name)
 
-        model.eval()
-        with torch.no_grad():
-            y = model(train_data)
-        loss = criterion(y, target_data)
-        pre_loss = loss.item()
+        # Evaluate the TRUE hard-decode loss averaged over several fresh noise draws. This is the
+        # quantity we actually care about (step 7 inference), so we use it both as the pre/post
+        # report and to pick which thresholds to keep -- guaranteeing the saved trees are never
+        # worse than the originals. The draws use FIXED seeds so that pre/post and the per-epoch
+        # best-selection all compare against exactly the same noise realizations.
+        def hard_eval_loss(num_draws=8):
+            model.eval()
+            model.acam_noise_model.train()  # re-enable per-draw noise sampling
+            total = 0.0
+            with torch.no_grad():
+                for d in range(num_draws):
+                    torch.manual_seed(123456 + d)
+                    y = model(train_data)
+                    total += criterion(y, target_data).item()
+            model.acam_noise_model.eval()
+            return total / num_draws
+
+        pre_loss = hard_eval_loss()
         print("pre_loss: ", pre_loss)
 
+        best_loss = pre_loss
         save_model(model, tree_path)
 
-        best_loss = pre_loss
         for epoch in range(epochs):
             model.train()
             for batch_data, batch_target in train_loader:
@@ -187,22 +213,14 @@ def finetune_tree(tree_dir, infinity, acam_g_min, acam_g_max, std_scale, stuck_f
                 optimizer.step()
                 scheduler.step()
 
-            model.eval()
-            with torch.no_grad():
-                y = model(train_data)
-            loss = criterion(y, target_data)
-            test_loss = loss.item()
+            test_loss = hard_eval_loss()
             if test_loss <= best_loss:
                 best_loss = test_loss
                 save_model(model, tree_path)
 
         load_model(model, tree_path)
 
-        model.eval()
-        with torch.no_grad():
-            y = model(train_data)
-        loss = criterion(y, target_data)
-        post_loss = loss.item()/len(y)
+        post_loss = hard_eval_loss()
         print("post_loss:", post_loss)
 
 

@@ -242,6 +242,25 @@ def generate_raw_data(filename, func_name, scale, zero, x_min, x_max, bits, out_
         x_min *= 10
         x_max *= 10
         num_samples *= (10 * 2)
+    if func_name == "silu":
+        # SiLU is non-monotonic: it dips to its minimum (-0.2785 at x=-1.2785) and, for more
+        # negative x, climbs back toward its left asymptote (0). The inverse (isilu) only recovers
+        # the increasing branch, so [x_min, x_max] above starts at the MINIMUM (~-1.28) and the
+        # left tail is never sampled. Real conv activations are frequently far more negative, and
+        # the LUT then maps them to the SiLU minimum (-0.2785) instead of ~0 -- a large systematic
+        # error. Extend the left bound until |SiLU| has decayed to within half a quantization step
+        # of 0, so the tail is represented; the ACAM's open leftmost interval then extrapolates the
+        # asymptote for anything beyond it.
+        orig_width = max(float(x_max) - float(x_min), 1e-6)
+        half_lsb = float(scale) * 0.5
+        f = function_list[func_name][0]
+        xl = float(x_min)
+        while xl > -100.0 and abs(float(f(np.array(xl)))) >= half_lsb:
+            xl -= 0.5
+        xl -= 0.5  # one extra step so the asymptote code itself is sampled
+        if xl < x_min:
+            num_samples = min(int(num_samples * (float(x_max) - xl) / orig_width), 200000)
+            x_min = xl
     samples = np.linspace(x_min, x_max, num_samples)
     for s in samples:
         x = np.array(s)

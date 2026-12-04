@@ -69,7 +69,7 @@ python main.py \
 --task_name=squad \
 --load_pretrained \
 --save_dir=quant \
---batch_size=16 \
+--batch_size=32 \
 --noise \
 --g_min=0 \
 --g_max=150 \
@@ -84,7 +84,7 @@ python main.py \
 --task_name=squad \
 --load \
 --load_dir=quant \
---batch_size=16 \
+--batch_size=32 \
 --noise \
 --g_min=0 \
 --g_max=150 \

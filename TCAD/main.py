@@ -20,6 +20,25 @@ os.environ['REQUESTS_CA_BUNDLE'] = ''
 os.environ['HF_HOME'] = os.path.join(os.environ['RACE_IT_PATH'], 'hf_download')
 os.environ['TORCH_HOME'] = os.path.join(os.environ['RACE_IT_PATH'], 'torch_download')
 
+# ---------------------------------------------------------------------------
+# CUDA_VISIBLE_DEVICES must be set BEFORE any import that initializes CUDA,
+# because models may call torch.cuda.is_available() at module level during import.
+# ---------------------------------------------------------------------------
+def _setup_cuda_visible_devices():
+    import argparse as _ap
+    p = _ap.ArgumentParser(add_help=False)
+    p.add_argument('--gpu', nargs='+', type=int, default=None)
+    p.add_argument('--evaluate', action='store_true')
+    p.add_argument('--calibrate', action='store_true')
+    a, _ = p.parse_known_args()
+    inference = a.evaluate or a.calibrate
+    gpus = a.gpu if a.gpu is not None else ([0] if inference else [0, 1, 2, 3, 4, 5, 6, 7])
+    os.environ['CUDA_VISIBLE_DEVICES'] = str(gpus[0]) if inference else ','.join(map(str, gpus))
+
+_setup_cuda_visible_devices()
+del _setup_cuda_visible_devices
+# ---------------------------------------------------------------------------
+
 import argparse
 
 import torch
@@ -28,13 +47,20 @@ from torch.nn.parallel import DistributedDataParallel as DDP
 from torch.utils.data.distributed import DistributedSampler
 import torch.multiprocessing as mp
 
-from models.cnn.utils import train_cnn, validate_cnn
+from models.cnn.utils import train_cnn, validate_cnn, evaluate_yolo, evaluate_retinanet
 from models.cnn.cifar10 import get_cifar10_model, prepare_cifar10_data
+from models.cnn.cifar100 import get_cifar100_model, prepare_cifar100_data
 from models.cnn.mnist import get_mnist_model, prepare_mnist_data
 from models.cnn.imagenet import get_imagenet_model, prepare_imagenet_data
+from models.cnn.inaturalist import get_inaturalist_model, prepare_inaturalist_data
+from models.cnn.coco import get_coco_model_yolo, get_coco_model_retinanet
+
+from models.rnn.librispeech import prepare_librispeech_model_rnnt, evaluate_rnnt, rnnt_ordering_forward
 
 from models.llm.utils import train_glue, evaluate_glue, train_squad, evaluate_squad, train_ptb, evaluate_ptb
 from models.llm.bert import get_bert_model_for_squad, get_bert_model_for_glue
+from models.llm.mobilebert import get_mobilebert_model_for_squad
+from models.llm.llama import get_llama_model, split_llama
 
 from models.utils.fuse import convert_model, print_params
 from models.utils.quant import quantizer_switcher
@@ -67,7 +93,7 @@ def parse_args():
     parser.add_argument('--evaluate', action='store_true', help='Only Evaluate without training',)
     parser.add_argument('--workers', type=int, default=8, help='Number of data loading workers (default: 8)',)
     parser.add_argument('--print_freq', type=int, default=10, help='Print frequency (default: 10)',)
-    parser.add_argument("--gpu", nargs='+', type=int, default=None, help="Which GPU to use.",)
+    parser.add_argument("--gpu", nargs='+', type=int, default=None, help="Which GPU(s) to use. For training, specify multiple GPUs. For inference (evaluate/calibrate), only the first GPU in the list is used.",)
     parser.add_argument("--port", type=str, default=None, help="If specified, overwrite auto generated port for multiple GPU.",)
     parser.add_argument("--seed", type=int, default=None, help="Seed to reproduce the same result.",)
 
@@ -101,6 +127,9 @@ def parse_args():
     parser.add_argument('--encode', action='store_true', help='Use gray encoding for output.',)
     parser.add_argument('--acam_finetuned', action='store_true', help='Use finetuned trees.',)
 
+    # Partition Llama model
+    parser.add_argument("--parts", type=str, default=None, help="e.g. head, 0-5, tail.",)
+
     # Digital slicing for DPE
     parser.add_argument('--digital_slicing', action='store_true', help='Use digital slicing for weights.',)
     parser.add_argument("--bits_per_cell", type=int, default=2, help="How many digital bits can a ReRAM cell store.",)
@@ -131,19 +160,34 @@ def parse_args():
     return args
 
 
-def run(args, device):
+def run(args, evaluate_device, training_devices):
     # Load data and build the model
     if args.task_name == "cifar10":
         pretrained_model = get_cifar10_model(args.model_type, args.load_pretrained, dropout=0.0)
         train_dataset, val_dataset = prepare_cifar10_data(args.batch_size, args.workers, use_imagenet_input_size=args.model_type=="efficientnet_v2_s")
+    elif args.task_name == "cifar100":
+        pretrained_model = get_cifar100_model(args.model_type, args.load_pretrained)
+        train_dataset, val_dataset = prepare_cifar100_data(args.batch_size, args.workers)
     elif args.task_name == "mnist":
         pretrained_model = get_mnist_model(args.model_type, args.load_pretrained)
         train_dataset, val_dataset = prepare_mnist_data(args.batch_size, args.workers)
     elif args.task_name == "imagenet":
         pretrained_model = get_imagenet_model(args.model_type, args.load_pretrained, download_pretrained=args.download_pretrained)
-        train_dataset, val_dataset = prepare_imagenet_data(args.batch_size, args.workers)
+        train_dataset, val_dataset = prepare_imagenet_data(args.batch_size, args.workers, args.model_type=="resnet50_mlperf")
+    elif args.task_name == "inaturalist":
+        pretrained_model = get_inaturalist_model(args.model_type, args.load_pretrained)
+        train_dataset, val_dataset = prepare_inaturalist_data(args.batch_size, args.workers)
+    elif args.model_type == "yolov9":
+        pretrained_model, post_process, metric, to_metrics_format, train_dataset, val_dataset, collate_fn = get_coco_model_yolo(args.batch_size, args.load_pretrained)
+    elif args.model_type == "retinanet":
+        pretrained_model, train_dataset, val_dataset, collate_fn = get_coco_model_retinanet(args.load_pretrained)
+    elif args.task_name == "librispeech":
+        pretrained_model, audio_preprocessor, train_dataset, val_dataset = prepare_librispeech_model_rnnt(args.load_pretrained)
     elif args.task_name == "squad":
-        pretrained_model, raw_datasets, validation_dataset, train_dataset, val_dataset, tokenizer, data_collator, metric = get_bert_model_for_squad()
+        if args.model_type == "mobilebert":
+            pretrained_model, raw_datasets, validation_dataset, train_dataset, val_dataset, tokenizer, data_collator, metric = get_mobilebert_model_for_squad(args.model_type)
+        else:
+            pretrained_model, raw_datasets, validation_dataset, train_dataset, val_dataset, tokenizer, data_collator, metric = get_bert_model_for_squad(args.model_type)
         # put these in args, the training thread will use these
         args.raw_datasets = raw_datasets
         args.validation_dataset = validation_dataset
@@ -155,6 +199,8 @@ def run(args, device):
         args.data_collator = data_collator
         args.metric = metric
         args.is_regression = is_regression
+    elif args.model_type in ["llama3.2_1B", "llama3.2_3B"]:
+        pretrained_model, train_list, test_list, tokenizer = get_llama_model(args.model_type)
     else:
         print("unrecognized dataset")
         exit(0)
@@ -163,12 +209,31 @@ def run(args, device):
         acam_dir = args.mapping_dir
     else:
         acam_dir = args.tree_dir
+
+    # Build one example input (the first sample of the val_dataset), formatted exactly as the
+    # model is called during evaluation. convert_model uses it to recover the execution order
+    # via a forward pass when torch.fx symbolic tracing is not possible (e.g. detection models).
+    if args.task_name in ["cifar10", "cifar100", "mnist", "imagenet", "inaturalist"]:
+        example_inputs = val_dataset[0][0].unsqueeze(0)              # model(images)
+    elif args.model_type == "retinanet":
+        example_inputs = ([val_dataset[0][0]],)                      # model([image])
+    elif args.model_type == "yolov9":
+        example_inputs = collate_fn([val_dataset[0]])[1]            # model(images)
+    elif args.task_name == "squad" or args.model_type in ["bert_base", "bert_tiny", "bert_large", "mobilebert"]:
+        example_inputs = data_collator([val_dataset[0]])            # model(**batch)
+    elif args.model_type == "rnnt":
+        # RNN-T has no single forward(); drive encoder/prediction/joint on the first sample.
+        example_inputs = lambda m: rnnt_ordering_forward(m, audio_preprocessor, val_dataset)
+    else:
+        example_inputs = None
+
     model = convert_model(pretrained_model, noise=args.noise, g_min=args.g_min, g_max=args.g_max, use_gce=args.use_gce, quant=args.quant, actbitW=args.bitwidth,
                           acam_noise=args.acam_noise, acam_g_min=args.acam_g_min, acam_g_max=args.acam_g_max, std_scale=args.std_scale,
                           stuck_fault=args.stuck_fault, stuck_mean=args.stuck_mean,
                           lut=args.lut, acam_rows=args.acam_rows, encode=args.encode, acam_dir=acam_dir, acam_finetuned=args.acam_finetuned, trainable=False,
                           digital_slicing=args.digital_slicing, bits_per_cell=args.bits_per_cell,
-                          export_workload = args.export_workload)
+                          export_workload = args.export_workload,
+                          example_inputs=example_inputs)
 
     if args.load:
         load_dir = os.path.join(args.load_dir, 'model_weights.pth')
@@ -189,19 +254,36 @@ def run(args, device):
 
     if args.calibrate:
         assert args.quant or args.digital_slicing, "Calibrating without quantizing the model"
-        model.to(device)
+        model.to(evaluate_device)
         if args.task_name == "squad":
             val_loader = torch.utils.data.DataLoader(train_dataset, batch_size=args.batch_size, shuffle=False, num_workers=args.workers, pin_memory=True, collate_fn=data_collator)
             quantizer_switcher(model, True, args.moving_min_max)
-            evaluate_squad(val_loader, model, raw_datasets, validation_dataset, device, metric)
+            evaluate_squad(val_loader, model, raw_datasets, validation_dataset, evaluate_device, metric)
         elif args.model_type in ["bert_base", "bert_tiny"]:
             val_loader = torch.utils.data.DataLoader(train_dataset, batch_size=args.batch_size, shuffle=False, num_workers=args.workers, pin_memory=True, collate_fn=data_collator)
             quantizer_switcher(model, True, args.moving_min_max)
-            evaluate_glue(val_loader, model, device, is_regression, metric, args.print_freq)
+            evaluate_glue(val_loader, model, evaluate_device, is_regression, metric, args.print_freq)
+        elif args.model_type in ["llama3.2_1B", "llama3.2_3B"]:
+            quantizer_switcher(model, True, args.moving_min_max)
+            evaluate_ptb(train_list, model, evaluate_device, args.batch_size)
+        elif args.model_type == "yolov9":
+            val_loader = torch.utils.data.DataLoader(val_dataset, batch_size=args.batch_size, shuffle=False, num_workers=args.workers, pin_memory=True, collate_fn=collate_fn)
+            quantizer_switcher(model, True, args.moving_min_max)
+            evaluate_yolo(model, val_loader, post_process, metric, to_metrics_format, evaluate_device)
+        elif args.model_type == "retinanet":
+            sampler_val = torch.utils.data.SequentialSampler(val_dataset)
+            data_loader_val = torch.utils.data.DataLoader(val_dataset, batch_size=args.batch_size, sampler=sampler_val, num_workers=args.workers, collate_fn=collate_fn)
+            quantizer_switcher(model, True, args.moving_min_max)
+            evaluate_retinanet(model, data_loader_val, evaluate_device)
+        elif args.model_type == "rnnt":
+            dataloader = torch.utils.data.DataLoader(val_dataset, batch_size=args.batch_size, shuffle=False)
+            quantizer_switcher(model, True, args.moving_min_max)
+            with torch.no_grad():
+                evaluate_rnnt(model, audio_preprocessor, dataloader)
         else:
             val_loader = torch.utils.data.DataLoader(train_dataset, batch_size=args.batch_size, shuffle=False, num_workers=args.workers, pin_memory=True)
             quantizer_switcher(model, True, args.moving_min_max)
-            validate_cnn(val_loader, model, criterion, device, args.print_freq)
+            validate_cnn(val_loader, model, criterion, evaluate_device, args.print_freq)
 
         print("===== Saving weights to ", os.path.join(args.save_dir, 'model_weights.pth'))
         torch.save(model.state_dict(), os.path.join(args.save_dir, 'model_weights.pth'))
@@ -211,16 +293,31 @@ def run(args, device):
     # Evaluate
 
     if args.evaluate:
-        model.to(device)
+        if (args.model_type in ["llama3.2_1B", "llama3.2_3B"]) and (args.parts is not None):
+            model = split_llama(model, args.parts)
+        model.to(evaluate_device)
         if args.task_name == "squad":
             val_loader = torch.utils.data.DataLoader(val_dataset, batch_size=args.batch_size, shuffle=False, num_workers=args.workers, pin_memory=True, collate_fn=data_collator)
-            evaluate_squad(val_loader, model, raw_datasets, validation_dataset, device, metric)
+            evaluate_squad(val_loader, model, raw_datasets, validation_dataset, evaluate_device, metric)
         elif args.model_type in ["bert_base", "bert_tiny"]:
             val_loader = torch.utils.data.DataLoader(val_dataset, batch_size=args.batch_size, shuffle=False, num_workers=args.workers, pin_memory=True, collate_fn=data_collator)
-            evaluate_glue(val_loader, model, device, is_regression, metric, args.print_freq)
+            evaluate_glue(val_loader, model, evaluate_device, is_regression, metric, args.print_freq)
+        elif args.model_type in ["llama3.2_1B", "llama3.2_3B"]:
+            evaluate_ptb(test_list, model, evaluate_device, args.batch_size, args.parts)
+        elif args.model_type == "yolov9":
+            val_loader = torch.utils.data.DataLoader(val_dataset, batch_size=args.batch_size, shuffle=False, num_workers=args.workers, pin_memory=True, collate_fn=collate_fn)
+            evaluate_yolo(model, val_loader, post_process, metric, to_metrics_format, evaluate_device)
+        elif args.model_type == "retinanet":
+            sampler_val = torch.utils.data.SequentialSampler(val_dataset)
+            data_loader_val = torch.utils.data.DataLoader(val_dataset, batch_size=args.batch_size, sampler=sampler_val, num_workers=args.workers, collate_fn=collate_fn)
+            evaluate_retinanet(model, data_loader_val, evaluate_device)
+        elif args.model_type == "rnnt":
+            dataloader = torch.utils.data.DataLoader(val_dataset, batch_size=args.batch_size, shuffle=False)
+            with torch.no_grad():
+                evaluate_rnnt(model, audio_preprocessor, dataloader)
         else:
             val_loader = torch.utils.data.DataLoader(val_dataset, batch_size=args.batch_size, shuffle=False, num_workers=args.workers, pin_memory=True)
-            validate_cnn(val_loader, model, criterion, device, args.print_freq)
+            validate_cnn(val_loader, model, criterion, evaluate_device, args.print_freq)
 
         if args.print_params:
             if args.use_gce:
@@ -238,18 +335,18 @@ def run(args, device):
 
     optimizer = torch.optim.Adam(model.parameters(), lr=args.learning_rate)
 
-    world_size = len(args.gpu)
+    world_size = len(training_devices)
     mp.spawn(
         train_process,
-        args=(world_size, model, optimizer, criterion, train_dataset, val_dataset, args),
+        args=(world_size, model, optimizer, criterion, train_dataset, val_dataset, training_devices, args),
         nprocs=world_size,
         join=True
     )
 
 
-def train_process(rank, world_size, model, optimizer, criterion, train_dataset, val_dataset, args):
+def train_process(rank, world_size, model, optimizer, criterion, train_dataset, val_dataset, training_devices, args):
     os.environ['MASTER_ADDR'] = 'localhost'
-    os.environ['MASTER_PORT'] = '123'+str(args.gpu[0])+str(args.gpu[0]) if args.port is None else args.port
+    os.environ['MASTER_PORT'] = '123'+str(training_devices[0])+str(training_devices[0]) if args.port is None else args.port
     os.environ['NCCL_P2P_DISABLE'] = '1'
     os.environ['TORCH_NCCL_ASYNC_ERROR_HANDLING'] = '1'
     torch.cuda.set_device(rank)
@@ -278,6 +375,8 @@ def train_process(rank, world_size, model, optimizer, criterion, train_dataset, 
         elif args.model_type in ["bert_base", "bert_tiny"]:
             train_glue(train_loader, model, optimizer, scheduler, args.weight_norm, epoch, rank, args.print_freq)
             acc1 = evaluate_glue(val_loader, model, rank, args.is_regression, args.metric, args.print_freq)
+        elif args.model_type in ["yolov9", "retinanet", "rnnt"]:
+            raise NotImplementedError("Training for this model type is not implemented yet.")
         else:
             train_cnn(train_loader, model, criterion, optimizer, args.weight_norm, epoch, rank, args.print_freq)
             acc1 = validate_cnn(val_loader, model, criterion, rank, args.print_freq)
@@ -342,15 +441,13 @@ def main():
     os.makedirs(args.load_dir, exist_ok=True)
     os.makedirs(args.save_dir, exist_ok=True)
 
-    if args.gpu is None:
-        args.gpu = [0, 1, 2, 3, 4, 5, 6, 7]
-    os.environ['CUDA_VISIBLE_DEVICES'] = ','.join(map(str, args.gpu))
-    device = torch.device("cuda") # only used for non-training, which only uses one GPU
+    training_devices = [int(g) for g in os.environ['CUDA_VISIBLE_DEVICES'].split(',')]  # only used for training
+    evaluate_device = torch.device("cuda")  # only used for non-training, which only uses one GPU
 
     if args.seed is not None:
         torch.manual_seed(args.seed)
 
-    run(args, device)
+    run(args, evaluate_device, training_devices)
 
 
 if __name__ == "__main__":

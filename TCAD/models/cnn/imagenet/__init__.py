@@ -18,9 +18,11 @@ import torch.utils.data
 import torchvision.datasets as datasets
 import torchvision.models as models
 import torchvision.transforms as transforms
+from torchvision.transforms import InterpolationMode
 
 from .efficientnet import efficientnet_v2_s, efficientnet_v2_m, efficientnet_v2_l
 from .resnet import resnet18, resnet34, resnet50, resnet101, resnet152
+from .resnet_mlperf import resnet50_mlperf
 from .vgg import vgg11, vgg11_bn, vgg13, vgg13_bn, vgg16, vgg16_bn, vgg19, vgg19_bn
 from .shufflenetv2 import shufflenet_v2_x1_0
 from .densenet import densenet121
@@ -52,6 +54,8 @@ def get_imagenet_model(mode_name, pretrained=True, dropout=None, download_pretra
         model = resnet101(pretrained, download_pretrained)
     elif mode_name == 'resnet152':
         model = resnet152(pretrained, download_pretrained)
+    elif mode_name == 'resnet50_mlperf':
+        model = resnet50_mlperf(pretrained)
     elif mode_name == 'vgg11':
         if dropout is not None:
             model = vgg11(pretrained, download_pretrained, dropout=dropout)
@@ -103,27 +107,68 @@ def get_imagenet_model(mode_name, pretrained=True, dropout=None, download_pretra
     return model
 
 
-def prepare_imagenet_data(batch_size, workers):
+class IncrementLabels(torch.utils.data.Dataset):
+    def __init__(self, dataset):
+        self.dataset = dataset
+
+    def __getitem__(self, index):
+        image, label = self.dataset[index]
+        return image, label + 1
+
+    def __len__(self):
+        return len(self.dataset)
+
+
+def prepare_imagenet_data(batch_size, workers, mlperf=False):
     traindir = 'data/imagenet_dataset/imagenet/train'
     valdir = 'data/imagenet_dataset/imagenet/val'
     normalize = transforms.Normalize(mean=[0.485, 0.456, 0.406], std=[0.229, 0.224, 0.225])
 
-    train_dataset = datasets.ImageFolder(
-        traindir,
-        transforms.Compose([
+    if not mlperf:
+        train_transforms = transforms.Compose([
             transforms.RandomResizedCrop(224),
             transforms.RandomHorizontalFlip(),
             transforms.ToTensor(),
             normalize,
-        ]))
+        ])
 
-    val_dataset = datasets.ImageFolder(
-        valdir,
-        transforms.Compose([
+        val_transforms = transforms.Compose([
             transforms.Resize(256),
             transforms.CenterCrop(224),
             transforms.ToTensor(),
             normalize,
-        ]))
+        ])
+    else:
+        train_transforms = transforms.Compose([
+            transforms.RandomResizedCrop(224),
+            transforms.RandomHorizontalFlip(),
+            transforms.ToTensor(),
+            transforms.Normalize(
+                mean=[123.68/255.0, 116.78/255.0, 103.94/255.0],
+                std= [1/255.0,      1/255.0,      1/255.0],
+            )
+        ])
+
+        val_transforms = transforms.Compose([
+            transforms.Resize(256, interpolation=InterpolationMode.BICUBIC),
+            transforms.CenterCrop(224),
+            transforms.ToTensor(),
+            transforms.Normalize(
+                mean=[123.68/255.0, 116.78/255.0, 103.94/255.0],
+                std= [1/255.0,      1/255.0,      1/255.0],
+            )
+        ])
+
+    train_dataset = datasets.ImageFolder(
+        traindir,
+        train_transforms)
+
+    val_dataset = datasets.ImageFolder(
+        valdir,
+        val_transforms)
+
+    if mlperf:
+        train_dataset = IncrementLabels(train_dataset)
+        val_dataset = IncrementLabels(val_dataset)
 
     return train_dataset, val_dataset

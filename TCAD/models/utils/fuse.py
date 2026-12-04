@@ -15,6 +15,7 @@
 ###
 
 import os
+import collections.abc
 import numpy as np
 from typing import List, Tuple
 
@@ -70,6 +71,9 @@ class ACAM(nn.Module):
         self.layer_name = layer_name
         self.acam_finetuned = acam_finetuned
         self.trainable = trainable
+        # softness of the threshold comparison used only by the trainable (finetuning) path,
+        # as a fraction of the input range. Smaller = closer to the hard step.
+        self.train_tau_frac = 0.01
 
         self.weight_low = nn.ModuleList()
         self.weight_high = nn.ModuleList()
@@ -102,31 +106,29 @@ class ACAM(nn.Module):
 
     @torch.jit.script
     def optimized_loop(
-        x: torch.Tensor,
+        x_low: torch.Tensor,
+        x_high: torch.Tensor,
         noise_weight_low: List[torch.Tensor],
         noise_weight_high: List[torch.Tensor],
         actbitW: int
     ) -> torch.Tensor:
-        _, num_elems = x.shape
+        _, num_elems = x_low.shape
         max_rows = 0
         for i in range(actbitW):
             max_rows = max(noise_weight_low[i].shape[0], max_rows)
 
-        y = torch.zeros((num_elems,), dtype=torch.int16, device=x.device)
-        output_low  = torch.empty((max_rows, num_elems), dtype=torch.bool, device=x.device)
-        output_high = torch.empty((max_rows, num_elems), dtype=torch.bool, device=x.device)
-        bits = torch.empty((num_elems,), dtype=torch.int16, device=x.device)
+        y = torch.zeros((num_elems,), dtype=torch.int16, device=x_low.device)
+        output_low  = torch.empty((max_rows, num_elems), dtype=torch.bool, device=x_low.device)
+        output_high = torch.empty((max_rows, num_elems), dtype=torch.bool, device=x_low.device)
 
         for i in range(actbitW):
             num_rows = noise_weight_low[i].shape[0]
 
-            torch.gt(x, noise_weight_low[i][:, 0].unsqueeze(1), out=output_low[:num_rows])
-            torch.gt(noise_weight_high[i][:, 0].unsqueeze(1), x, out=output_high[:num_rows])
+            torch.gt(x_low, noise_weight_low[i][:, 0].unsqueeze(1), out=output_low[:num_rows])
+            torch.gt(noise_weight_high[i][:, 0].unsqueeze(1), x_high, out=output_high[:num_rows])
             torch.bitwise_and(output_low[:num_rows], output_high[:num_rows], out=output_low[:num_rows])
-            for j in range(1, num_rows):
-                 torch.bitwise_or(output_low[0], output_low[j], out=output_low[0])
-            bits.copy_(output_low[0].to(torch.int16))
-            y += bits << i
+            bit = output_low[:num_rows].any(dim=0)
+            y += bit.to(torch.int16) << i
 
         return y
 
@@ -136,6 +138,9 @@ class ACAM(nn.Module):
             y = y >> 1
             binary = binary ^ y
         return binary
+
+    def _clip_input(self, x):
+        return self.acam_noise_model.clip_input(x)
 
     def forward(self, x):
         if self.lut:
@@ -152,32 +157,63 @@ class ACAM(nn.Module):
                     noise_weight_high.append(self.weight_high[i].acam_weight)
 
             if self.trainable:
+                # Differentiable finetuning path. Two problems with a naive soft model:
+                #   (1) the membership S/(S+eps) saturates to ~1 everywhere, so threshold
+                #       gradients vanish; we use a non-saturating sigmoid membership instead.
+                #   (2) optimizing the soft output does not minimize the TRUE (hard) decoded
+                #       output, so we use a straight-through estimator: the forward value is the
+                #       exact hard decode, while gradients flow through the soft surrogate.
+                x_low, x_high = self._clip_input(x)
+                tau = (x.max() - x.min()).detach() * self.train_tau_frac + 1e-12
                 bit_tensors = []
                 for i in range(self.actbitW):
-                    output_low = x - noise_weight_low[i][:,0].unsqueeze(1)
-                    output_high = noise_weight_high[i][:,0].unsqueeze(1) - x
-                    output_high_low = F.relu(output_low) * F.relu(output_high)
-                    output_high_low = torch.sum(output_high_low, dim=0)
-                    output_high_low = output_high_low / (output_high_low + 1e-8)
-                    bit_tensors.append(output_high_low)
+                    # soft "match this ACAM row" then soft-OR across rows: 1 - prod(1 - row_match)
+                    row_match = torch.sigmoid((x_low - noise_weight_low[i][:, 0].unsqueeze(1)) / tau) \
+                              * torch.sigmoid((noise_weight_high[i][:, 0].unsqueeze(1) - x_high) / tau)
+                    soft_bit = 1.0 - torch.prod(1.0 - row_match, dim=0)
+                    bit_tensors.append(soft_bit)
 
                 if self.encode:
+                    # gray decode using a multilinear soft-XOR: a XOR b = a + b - 2ab
                     b = [None for i in range(self.actbitW)]
                     b[self.actbitW-1] = bit_tensors[self.actbitW-1]
                     for i in range(self.actbitW - 2, -1, -1):
-                        b[i] = (bit_tensors[i] - b[i+1]) ** 2
-                    y = b[0]
+                        b[i] = bit_tensors[i] + b[i+1] - 2 * bit_tensors[i] * b[i+1]
+                    y_soft = b[0]
                     for i in range(1, self.actbitW):
-                        y += b[i] * 2**i
+                        y_soft = y_soft + b[i] * 2**i
                 else:
-                    y = bit_tensors[0]
+                    y_soft = bit_tensors[0]
                     for i in range(1, self.actbitW):
-                        y += bit_tensors[i] * 2**i
+                        y_soft = y_soft + bit_tensors[i] * 2**i
+
+                # straight-through: forward equals the exact hard decode, backward uses y_soft
+                with torch.no_grad():
+                    y_hard = self.optimized_loop(x_low, x_high, noise_weight_low, noise_weight_high, self.actbitW)
+                    if self.encode:
+                        y_hard = self.gray_decode(y_hard, self.actbitW)
+                    y_hard = y_hard.to(y_soft.dtype)
+                y = y_soft + (y_hard - y_soft).detach()
             else:
-                y = self.optimized_loop(x, noise_weight_low, noise_weight_high, self.actbitW)
-                if self.encode:
-                    y = self.gray_decode(y, self.actbitW)
-                y = y.to(torch.float32)
+                if self.function in ("exp", "log"):
+                    # The exp/log ACAMs (attention matmul/softmax) receive inputs that are sums of
+                    # dequantized 8-bit codes, so they take very few distinct values (e.g. ~1.8k
+                    # out of billions). optimized_loop is elementwise, so decode only the unique
+                    # inputs and scatter the codes back -- numerically identical (verified), but
+                    # turns billions of comparisons into thousands. The continuous relu/identity
+                    # ADC inputs are high-cardinality, so they keep the plain full decode.
+                    uniq, inv = torch.unique(x[0], return_inverse=True)
+                    uniq_low, uniq_high = self._clip_input(uniq.unsqueeze(0))
+                    y = self.optimized_loop(uniq_low, uniq_high, noise_weight_low, noise_weight_high, self.actbitW)
+                    if self.encode:
+                        y = self.gray_decode(y, self.actbitW)
+                    y = y[inv].to(torch.float32)
+                else:
+                    x_low, x_high = self._clip_input(x)
+                    y = self.optimized_loop(x_low, x_high, noise_weight_low, noise_weight_high, self.actbitW)
+                    if self.encode:
+                        y = self.gray_decode(y, self.actbitW)
+                    y = y.to(torch.float32)
 
             y = y.reshape(old_shape)
 
@@ -279,26 +315,27 @@ class ACAM1Op(nn.Module):
 
     @torch.jit.script
     def optimized_loop(
-        x: torch.Tensor,
+        x_low: torch.Tensor,
+        x_high: torch.Tensor,
         noise_weight_low: List[torch.Tensor],
         noise_weight_high: List[torch.Tensor],
         actbitW: int
     ) -> torch.Tensor:
-        _, num_elems = x.shape
+        _, num_elems = x_low.shape
         max_rows = 0
         for i in range(actbitW):
             max_rows = max(noise_weight_low[i].shape[0], max_rows)
 
-        y = torch.zeros((num_elems,), dtype=torch.int16, device=x.device)
-        output_low  = torch.empty((max_rows, num_elems), dtype=torch.bool, device=x.device)
-        output_high = torch.empty((max_rows, num_elems), dtype=torch.bool, device=x.device)
-        bits = torch.empty((num_elems,), dtype=torch.int16, device=x.device)
+        y = torch.zeros((num_elems,), dtype=torch.int16, device=x_low.device)
+        output_low  = torch.empty((max_rows, num_elems), dtype=torch.bool, device=x_low.device)
+        output_high = torch.empty((max_rows, num_elems), dtype=torch.bool, device=x_low.device)
+        bits = torch.empty((num_elems,), dtype=torch.int16, device=x_low.device)
 
         for i in range(actbitW):
             num_rows = noise_weight_low[i].shape[0]
 
-            torch.gt(x, noise_weight_low[i][:, 0].unsqueeze(1), out=output_low[:num_rows])
-            torch.gt(noise_weight_high[i][:, 0].unsqueeze(1), x, out=output_high[:num_rows])
+            torch.gt(x_low, noise_weight_low[i][:, 0].unsqueeze(1), out=output_low[:num_rows])
+            torch.gt(noise_weight_high[i][:, 0].unsqueeze(1), x_high, out=output_high[:num_rows])
             torch.bitwise_and(output_low[:num_rows], output_high[:num_rows], out=output_low[:num_rows])
             for j in range(1, num_rows):
                  torch.bitwise_or(output_low[0], output_low[j], out=output_low[0])
@@ -313,6 +350,9 @@ class ACAM1Op(nn.Module):
             y = y >> 1
             binary = binary ^ y
         return binary
+
+    def _clip_input(self, x):
+        return self.acam_noise_model.clip_input(x)
 
     def forward(self, x):
         if self.quant:
@@ -335,10 +375,11 @@ class ACAM1Op(nn.Module):
                     noise_weight_high.append(self.weight_high[i].acam_weight)
 
             if self.trainable:
+                x_low, x_high = self._clip_input(x)
                 bit_tensors = []
                 for i in range(self.actbitW):
-                    output_low = x - noise_weight_low[i][:,0].unsqueeze(1)
-                    output_high = noise_weight_high[i][:,0].unsqueeze(1) - x
+                    output_low = x_low - noise_weight_low[i][:,0].unsqueeze(1)
+                    output_high = noise_weight_high[i][:,0].unsqueeze(1) - x_high
                     output_high_low = F.relu(output_low) * F.relu(output_high)
                     output_high_low = torch.sum(output_high_low, dim=0)
                     output_high_low = output_high_low / (output_high_low + 1e-8)
@@ -357,7 +398,8 @@ class ACAM1Op(nn.Module):
                     for i in range(1, self.actbitW):
                         y += bit_tensors[i] * 2**i
             else:
-                y = self.optimized_loop(x, noise_weight_low, noise_weight_high, self.actbitW)
+                x_low, x_high = self._clip_input(x)
+                y = self.optimized_loop(x_low, x_high, noise_weight_low, noise_weight_high, self.actbitW)
                 if self.encode:
                     y = self.gray_decode(y, self.actbitW)
                 y = y.to(torch.float32)
@@ -470,49 +512,53 @@ class ACAM2Ops(nn.Module):
 
     @torch.jit.script
     def optimized_loop(
-        x1_high: torch.Tensor,
-        x1_low: torch.Tensor,
-        x2_high: torch.Tensor,
-        x2_low: torch.Tensor,
+        x1_high_lo: torch.Tensor,
+        x1_high_hi: torch.Tensor,
+        x1_low_lo: torch.Tensor,
+        x1_low_hi: torch.Tensor,
+        x2_high_lo: torch.Tensor,
+        x2_high_hi: torch.Tensor,
+        x2_low_lo: torch.Tensor,
+        x2_low_hi: torch.Tensor,
         input1_noise_weight_low: List[torch.Tensor],
         input1_noise_weight_high: List[torch.Tensor],
         input2_noise_weight_low: List[torch.Tensor],
         input2_noise_weight_high: List[torch.Tensor],
         actbitW: int
     ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-        _, num_elems = x1_high.shape
+        _, num_elems = x1_high_lo.shape
         max_rows = 0
         for i in range(actbitW):
             max_rows = max(input1_noise_weight_low[i].shape[0], max_rows)
 
-        y1 = torch.zeros((num_elems,), dtype=torch.int16, device=x1_high.device)
-        y2 = torch.zeros((num_elems,), dtype=torch.int16, device=x1_high.device)
-        y3 = torch.zeros((num_elems,), dtype=torch.int16, device=x1_high.device)
-        y4 = torch.zeros((num_elems,), dtype=torch.int16, device=x1_high.device)
-        x1_high_output_low  = torch.empty((max_rows, num_elems), dtype=torch.bool, device=x1_high.device)
-        x1_high_output_high = torch.empty((max_rows, num_elems), dtype=torch.bool, device=x1_high.device)
-        x1_low_output_low  = torch.empty((max_rows, num_elems), dtype=torch.bool, device=x1_high.device)
-        x1_low_output_high = torch.empty((max_rows, num_elems), dtype=torch.bool, device=x1_high.device)
-        x2_high_output_low  = torch.empty((max_rows, num_elems), dtype=torch.bool, device=x1_high.device)
-        x2_high_output_high = torch.empty((max_rows, num_elems), dtype=torch.bool, device=x1_high.device)
-        x2_low_output_low  = torch.empty((max_rows, num_elems), dtype=torch.bool, device=x1_high.device)
-        x2_low_output_high = torch.empty((max_rows, num_elems), dtype=torch.bool, device=x1_high.device)
-        bits = torch.empty((num_elems,), dtype=torch.int16, device=x1_high.device)
+        y1 = torch.zeros((num_elems,), dtype=torch.int16, device=x1_high_lo.device)
+        y2 = torch.zeros((num_elems,), dtype=torch.int16, device=x1_high_lo.device)
+        y3 = torch.zeros((num_elems,), dtype=torch.int16, device=x1_high_lo.device)
+        y4 = torch.zeros((num_elems,), dtype=torch.int16, device=x1_high_lo.device)
+        x1_high_output_low  = torch.empty((max_rows, num_elems), dtype=torch.bool, device=x1_high_lo.device)
+        x1_high_output_high = torch.empty((max_rows, num_elems), dtype=torch.bool, device=x1_high_lo.device)
+        x1_low_output_low  = torch.empty((max_rows, num_elems), dtype=torch.bool, device=x1_high_lo.device)
+        x1_low_output_high = torch.empty((max_rows, num_elems), dtype=torch.bool, device=x1_high_lo.device)
+        x2_high_output_low  = torch.empty((max_rows, num_elems), dtype=torch.bool, device=x1_high_lo.device)
+        x2_high_output_high = torch.empty((max_rows, num_elems), dtype=torch.bool, device=x1_high_lo.device)
+        x2_low_output_low  = torch.empty((max_rows, num_elems), dtype=torch.bool, device=x1_high_lo.device)
+        x2_low_output_high = torch.empty((max_rows, num_elems), dtype=torch.bool, device=x1_high_lo.device)
+        bits = torch.empty((num_elems,), dtype=torch.int16, device=x1_high_lo.device)
 
         for i in range(actbitW):
             num_rows = input1_noise_weight_low[i].shape[0]
 
-            torch.gt(x1_high, input1_noise_weight_low[i][:, 0].unsqueeze(1), out=x1_high_output_low[:num_rows])
-            torch.gt(input1_noise_weight_high[i][:, 0].unsqueeze(1), x1_high, out=x1_high_output_high[:num_rows])
+            torch.gt(x1_high_lo, input1_noise_weight_low[i][:, 0].unsqueeze(1), out=x1_high_output_low[:num_rows])
+            torch.gt(input1_noise_weight_high[i][:, 0].unsqueeze(1), x1_high_hi, out=x1_high_output_high[:num_rows])
 
-            torch.gt(x1_low, input1_noise_weight_low[i][:, 0].unsqueeze(1), out=x1_low_output_low[:num_rows])
-            torch.gt(input1_noise_weight_high[i][:, 0].unsqueeze(1), x1_low, out=x1_low_output_high[:num_rows])
+            torch.gt(x1_low_lo, input1_noise_weight_low[i][:, 0].unsqueeze(1), out=x1_low_output_low[:num_rows])
+            torch.gt(input1_noise_weight_high[i][:, 0].unsqueeze(1), x1_low_hi, out=x1_low_output_high[:num_rows])
 
-            torch.gt(x2_high, input2_noise_weight_low[i][:, 0].unsqueeze(1), out=x2_high_output_low[:num_rows])
-            torch.gt(input2_noise_weight_high[i][:, 0].unsqueeze(1), x2_high, out=x2_high_output_high[:num_rows])
+            torch.gt(x2_high_lo, input2_noise_weight_low[i][:, 0].unsqueeze(1), out=x2_high_output_low[:num_rows])
+            torch.gt(input2_noise_weight_high[i][:, 0].unsqueeze(1), x2_high_hi, out=x2_high_output_high[:num_rows])
 
-            torch.gt(x2_low, input2_noise_weight_low[i][:, 0].unsqueeze(1), out=x2_low_output_low[:num_rows])
-            torch.gt(input2_noise_weight_high[i][:, 0].unsqueeze(1), x2_low, out=x2_low_output_high[:num_rows])
+            torch.gt(x2_low_lo, input2_noise_weight_low[i][:, 0].unsqueeze(1), out=x2_low_output_low[:num_rows])
+            torch.gt(input2_noise_weight_high[i][:, 0].unsqueeze(1), x2_low_hi, out=x2_low_output_high[:num_rows])
 
             torch.bitwise_and(x1_high_output_low[:num_rows], x1_high_output_high[:num_rows], out=x1_high_output_low[:num_rows])
             torch.bitwise_and(x1_low_output_low[:num_rows], x1_low_output_high[:num_rows], out=x1_low_output_low[:num_rows])
@@ -578,27 +624,10 @@ class ACAM2Ops(nn.Module):
                     input2_noise_weight_high.append(self.input2_weight_high[i].acam_weight)
 
             if self.trainable:
-                bit_tensors = []
-                for i in range(self.actbitW):
-                    output_low = x - noise_weight_low[i][:,0].unsqueeze(1)
-                    output_high = noise_weight_high[i][:,0].unsqueeze(1) - x
-                    output_high_low = F.relu(output_low) * F.relu(output_high)
-                    output_high_low = torch.sum(output_high_low, dim=0)
-                    output_high_low = output_high_low / (output_high_low + 1e-8)
-                    bit_tensors.append(output_high_low)
-
-                if self.encode:
-                    b = [None for i in range(self.actbitW)]
-                    b[self.actbitW-1] = bit_tensors[self.actbitW-1]
-                    for i in range(self.actbitW - 2, -1, -1):
-                        b[i] = (bit_tensors[i] - b[i+1]) ** 2
-                    y = b[0]
-                    for i in range(1, self.actbitW):
-                        y += b[i] * 2**i
-                else:
-                    y = bit_tensors[0]
-                    for i in range(1, self.actbitW):
-                        y += bit_tensors[i] * 2**i
+                raise NotImplementedError(
+                    "Differentiable finetuning (trainable=True) is not supported for the "
+                    "2-operand ACAM (ACAM2Ops)."
+                )
             else:
                 x1 = x1.to(torch.int)
                 x2 = x2.to(torch.int)
@@ -609,7 +638,12 @@ class ACAM2Ops(nn.Module):
                 x2_high = (x2 >> 4) & 0b1111
                 x2_low = x2 & 0b1111
 
-                y4, y3, y2, y1 = self.optimized_loop(x1_high, x1_low, x2_high, x2_low, input1_noise_weight_low, input1_noise_weight_high, input2_noise_weight_low, input2_noise_weight_high, self.actbitW)
+                x1_high_lo, x1_high_hi = self.input1_acam_noise_model.clip_input(x1_high)
+                x1_low_lo, x1_low_hi = self.input1_acam_noise_model.clip_input(x1_low)
+                x2_high_lo, x2_high_hi = self.input2_acam_noise_model.clip_input(x2_high)
+                x2_low_lo, x2_low_hi = self.input2_acam_noise_model.clip_input(x2_low)
+
+                y4, y3, y2, y1 = self.optimized_loop(x1_high_lo, x1_high_hi, x1_low_lo, x1_low_hi, x2_high_lo, x2_high_hi, x2_low_lo, x2_low_hi, input1_noise_weight_low, input1_noise_weight_high, input2_noise_weight_low, input2_noise_weight_high, self.actbitW)
                 if self.encode:
                     y1 = self.gray_decode(y1, 4)
                     y2 = self.gray_decode(y2, 4)
@@ -686,7 +720,6 @@ class AnalogConv2d(nn.Conv2d):
 
         self.actbitW = actbitW
         if (activation is not None) and (not self.use_gce):
-            assert activation == 'identity', "Only identity activation (to replace ADC) could be in conv2d"
             self.activation = AnalogAct(
                 activation=activation,
                 use_gce=self.use_gce,
@@ -772,6 +805,122 @@ class AnalogConv2d(nn.Conv2d):
             #file.write("  notes: Conv2d\n")
 
 
+class AnalogConv3d(nn.Conv3d):
+    def __init__(
+        self,
+        conv_layer = None,
+        noise = False,
+        g_min = 0,
+        g_max = 150,
+        activation = None,
+        use_gce = False,
+        quant = False,
+        actbitW = 8,
+        acam_noise = False,
+        acam_g_min = 0,
+        acam_g_max = 150,
+        std_scale = 1.0,
+        stuck_fault=False,
+        stuck_mean=0.04,
+        lut = False,
+        acam_rows = None,
+        encode = False,
+        acam_dir = None,
+        layer_name = None,
+        acam_finetuned = False,
+        trainable = False,
+        digital_slicing = False,
+        bits_per_cell = 2,
+        export_workload = False,
+    ):
+        assert type(conv_layer) == nn.Conv3d
+        super().__init__(conv_layer.in_channels, conv_layer.out_channels, conv_layer.kernel_size,
+                         stride=conv_layer.stride,
+                         padding=conv_layer.padding,
+                         dilation=conv_layer.dilation,
+                         groups=conv_layer.groups,
+                         bias=True if conv_layer.bias is not None else False,
+                         padding_mode=conv_layer.padding_mode)
+        self.dpe_weight = torch.nn.Parameter(conv_layer.weight.detach())  # name it dpe_weight for regularization
+        if conv_layer.bias is not None:
+            self.bias = torch.nn.Parameter(conv_layer.bias.detach())
+        else:
+            self.register_parameter('bias', None)
+
+        self.use_gce = use_gce
+        self.acam_dir = acam_dir
+        self.layer_name = layer_name
+
+        self.noise = noise
+        self.g_min = g_min
+        self.g_max = g_max
+        self.dpe_noise_model = DPENoise(self.g_min, self.g_max, std_scale, conv_layer.weight.shape, True, stuck_fault, stuck_mean)
+
+        self.actbitW = actbitW
+        if (activation is not None) and (not self.use_gce):
+            self.activation = AnalogAct(
+                activation=activation,
+                use_gce=self.use_gce,
+                quant=quant,
+                actbitW=self.actbitW,
+                acam_noise=acam_noise,
+                acam_g_min=acam_g_min,
+                acam_g_max=acam_g_max,
+                std_scale=std_scale,
+                stuck_fault=stuck_fault,
+                stuck_mean=stuck_mean,
+                lut=lut,
+                acam_rows=acam_rows,
+                encode=encode,
+                acam_dir=self.acam_dir,
+                layer_name=self.layer_name+".activation",
+                acam_finetuned=acam_finetuned,
+                trainable=trainable,
+                export_workload=False,
+            )
+        else:
+            self.activation = None
+
+        self.digital_slicing = digital_slicing
+        self.bits_per_cell = bits_per_cell
+        if self.digital_slicing:
+            self.weight_quant = AsymmetricStatMovingQuantizer(self.actbitW, range="neg_and_pos")
+            self.dpe_noise_model_digital = DPENoise(self.g_min, self.g_max, std_scale, conv_layer.weight.shape + (self.actbitW // self.bits_per_cell,), False, stuck_fault, stuck_mean)
+
+        self.export_workload = export_workload
+
+    def forward(self, x):
+        if self.digital_slicing:
+            if self.noise:
+                dpe_weight = self.weight_quant(self.dpe_weight, mode="quant")
+                dpe_weight_slice, sign = weight_slicing(dpe_weight, self.actbitW, self.bits_per_cell)
+                dpe_weight_slice = self.dpe_noise_model_digital(dpe_weight_slice)
+                dpe_weight = weight_recompose(dpe_weight_slice, sign, self.actbitW, self.bits_per_cell)
+                dpe_weight = self.weight_quant(dpe_weight, mode="dequant")
+            else:
+                dpe_weight = self.weight_quant(self.dpe_weight)
+        else:
+            if self.noise:
+                dpe_weight = self.dpe_noise_model(self.dpe_weight)
+            else:
+                dpe_weight = self.dpe_weight
+
+        y = self._conv_forward(x, dpe_weight, self.bias)
+
+        if self.activation is not None:
+            y = self.activation(y)
+
+        if self.export_workload:
+            self.print_workload(x, y)
+
+        return y
+
+    def print_workload(self, x, y):
+        # TODO: workload export is not yet implemented for Conv3d (only reached when
+        # --export_workload is set; the yolo eval path never sets it).
+        return
+
+
 class AnalogLinear(nn.Linear):
     def __init__(
         self,
@@ -820,7 +969,6 @@ class AnalogLinear(nn.Linear):
 
         self.actbitW = actbitW
         if (activation is not None) and (not self.use_gce):
-            assert activation == 'identity', "Only identity activation (to replace ADC) could be in linear"
             self.activation = AnalogAct(
                 activation=activation,
                 use_gce=self.use_gce,
@@ -1556,6 +1704,62 @@ def create_AnalogConv2d(
     return new_module, parent_name, name
 
 
+def create_AnalogConv3d(
+    conv3d_layer,
+    noise,
+    g_min,
+    g_max,
+    activation,
+    use_gce,
+    quant,
+    actbitW,
+    acam_noise,
+    acam_g_min,
+    acam_g_max,
+    std_scale,
+    stuck_fault,
+    stuck_mean,
+    lut,
+    acam_rows,
+    encode,
+    acam_dir,
+    conv3d_name,
+    acam_finetuned,
+    trainable,
+    digital_slicing,
+    bits_per_cell,
+    export_workload,
+):
+    new_module = AnalogConv3d(
+        conv_layer=conv3d_layer,
+        noise=noise,
+        g_min=g_min,
+        g_max=g_max,
+        activation=activation,
+        use_gce=use_gce,
+        quant=quant,
+        actbitW=actbitW,
+        acam_noise=acam_noise,
+        acam_g_min=acam_g_min,
+        acam_g_max=acam_g_max,
+        std_scale=std_scale,
+        stuck_fault=stuck_fault,
+        stuck_mean=stuck_mean,
+        lut=lut,
+        acam_rows=acam_rows,
+        encode=encode,
+        acam_dir=acam_dir,
+        layer_name=conv3d_name,
+        acam_finetuned=acam_finetuned,
+        trainable=trainable,
+        digital_slicing=digital_slicing,
+        bits_per_cell=bits_per_cell,
+        export_workload=export_workload,
+    )
+    parent_name, name = _parent_name(conv3d_name)
+    return new_module, parent_name, name
+
+
 def create_AnalogLinear(
     linear_layer,
     noise,
@@ -1612,6 +1816,206 @@ def create_AnalogLinear(
     return new_module, parent_name, name
 
 
+####################################################################################################################
+
+
+def _is_leaf_module(module):
+    return next(module.children(), None) is None
+
+
+def _infer_model_device(model):
+    '''
+        Return the device the model lives on (from its first parameter or buffer),
+        or None if it has none (then inputs are left untouched).
+    '''
+    for p in model.parameters():
+        return p.device
+    for b in model.buffers():
+        return b.device
+    return None
+
+
+def _move_to_device(obj, device):
+    '''
+        Recursively move tensors inside obj (tensor / list / tuple / mapping) to device.
+        Non-tensor leaves are returned unchanged.
+    '''
+    if device is None:
+        return obj
+    if isinstance(obj, torch.Tensor):
+        return obj.to(device)
+    if isinstance(obj, collections.abc.Mapping):
+        return type(obj)({k: _move_to_device(v, device) for k, v in obj.items()})
+    if isinstance(obj, (list, tuple)):
+        return type(obj)(_move_to_device(v, device) for v in obj)
+    return obj
+
+
+def _collect_execution_order_via_hooks(model, example_inputs):
+    '''
+        Run a single forward pass and record the order in which leaf modules are
+        actually executed. This reflects the true data-flow order and works for any
+        runnable model, including ones that torch.fx cannot trace.
+    '''
+    order = []
+    handles = []
+    seen = set()
+
+    def make_hook(name):
+        def hook(module, inputs, output):
+            order.append((name, module))
+        return hook
+
+    for name, module in model.named_modules(remove_duplicate=False):
+        if id(module) in seen:
+            continue
+        seen.add(id(module))
+        if _is_leaf_module(module):
+            handles.append(module.register_forward_hook(make_hook(name)))
+
+    was_training = model.training
+    model.eval()
+    try:
+        with torch.no_grad():
+            if callable(example_inputs):
+                # A custom "driver" that runs the forward pass(es) itself. Used for models
+                # like RNN-T that have no single forward() and must drive several sub-modules.
+                example_inputs(model)
+            else:
+                # Move the inputs to the model's device so a model already placed on GPU at
+                # build time (e.g. YOLO) does not fail with a device mismatch, then dispatch.
+                example_inputs = _move_to_device(example_inputs, _infer_model_device(model))
+                if isinstance(example_inputs, collections.abc.Mapping):
+                    model(**example_inputs)
+                elif isinstance(example_inputs, (list, tuple)):
+                    model(*example_inputs)
+                else:
+                    model(example_inputs)
+    finally:
+        for handle in handles:
+            handle.remove()
+        model.train(was_training)
+
+    return order
+
+
+def _collect_execution_order_via_fx(model):
+    '''
+        Use torch.fx symbolic tracing to recover the execution order of leaf
+        modules from the data-flow graph, without needing an example input.
+        Matmul/Softmax are kept as leaf modules so they are not traced into.
+    '''
+    import torch.fx as fx
+
+    class _LeafTracer(fx.Tracer):
+        def is_leaf_module(self, module, module_qualified_name):
+            if isinstance(module, (Matmul, Softmax)):
+                return True
+            return super().is_leaf_module(module, module_qualified_name)
+
+    graph = _LeafTracer().trace(model)
+    modules = dict(model.named_modules(remove_duplicate=False))
+    order = []
+    for node in graph.nodes:
+        if node.op == "call_module" and node.target in modules:
+            order.append((node.target, modules[node.target]))
+    return order
+
+
+def _activation_function_name(module):
+    '''
+        Map a torch activation module to the function name understood by AnalogAct.
+    '''
+    if isinstance(module, nn.Tanh):
+        return "tanh"
+    if isinstance(module, nn.Sigmoid):
+        return "sigmoid"
+    if isinstance(module, nn.SiLU):
+        return "silu"
+    if isinstance(module, nn.ReLU):
+        return "relu"
+    if isinstance(module, nn.GELU):
+        return "gelu"
+    raise ValueError(f"Unsupported activation module: {type(module).__name__}")
+
+
+def _check_activation_predecessors(ordered_items):
+    '''
+        Ensure every activation module (the same nn.Module object) is only ever applied
+        directly after one single predecessor module across the whole forward pass.
+
+        conv2d / linear / matmul / softmax / standalone activations and every other layer
+        may still be reused freely; this restriction applies only to activation modules. It
+        is needed because the conversion may fuse an activation into the conv/linear it
+        directly follows and then delete the standalone activation: if the same activation
+        instance followed different modules, that fusion/deletion would be ambiguous.
+    '''
+    activation_types = (nn.Tanh, nn.Sigmoid, nn.SiLU, nn.ReLU, nn.GELU)
+    pred_id = {}    # id(activation) -> id(predecessor module) or None
+    pred_info = {}  # id(activation) -> (activation_name, predecessor_name)
+    for i, (name, module) in enumerate(ordered_items):
+        if not isinstance(module, activation_types):
+            continue
+        if i > 0:
+            prev_name, prev_module = ordered_items[i - 1]
+            pid = id(prev_module)
+        else:
+            prev_name, pid = None, None
+        if id(module) in pred_id:
+            if pred_id[id(module)] != pid:
+                _, first_pred = pred_info[id(module)]
+                raise RuntimeError(
+                    f"convert_model: activation '{name}' (the same module object) is applied "
+                    f"after different modules in the forward pass: once after '{first_pred}' "
+                    f"and again after '{prev_name}'. The same activation instance must always "
+                    f"follow the same module; please give each usage its own activation instance."
+                )
+        else:
+            pred_id[id(module)] = pid
+            pred_info[id(module)] = (name, prev_name)
+
+
+def _ordered_modules_for_conversion(model, example_inputs=None):
+    '''
+        Return a list of (qualified_name, module) in execution order.
+
+        model.named_modules() only reflects the order in which modules were
+        *defined*, not the order in which they run. Pairing a conv/linear with the
+        activation that follows it requires the *execution* order, so we recover it
+        first via torch.fx symbolic tracing, and -- only if that is not possible --
+        via a real forward pass over example_inputs with hooks. We never fall back to
+        definition order, because it may not match the true runtime order; if neither
+        method works we raise.
+    '''
+    errors = []
+    # First choice: torch.fx symbolic tracing (no example input needed).
+    try:
+        order = _collect_execution_order_via_fx(model)
+        if order:
+            return order
+        errors.append("torch.fx ordering returned no modules")
+    except Exception as e:
+        errors.append(f"torch.fx ordering failed: {e!r}")
+
+    # Fallback: run one real forward pass over example_inputs and record the order.
+    if example_inputs is not None:
+        try:
+            order = _collect_execution_order_via_hooks(model, example_inputs)
+            if order:
+                return order
+            errors.append("hook-based ordering returned no modules")
+        except Exception as e:
+            errors.append(f"hook-based ordering failed: {e!r}")
+    else:
+        errors.append("hook-based ordering skipped (no example_inputs provided)")
+
+    raise RuntimeError(
+        "convert_model: could not determine module execution order, and refusing to "
+        "fall back to definition order because it may not match the true runtime order. "
+        "Tried: " + "; ".join(errors) + "."
+    )
+
+
 def convert_model(
     model,
     noise,
@@ -1635,6 +2039,7 @@ def convert_model(
     digital_slicing,
     bits_per_cell,
     export_workload,
+    example_inputs=None,
 ):
     if acam_rows is None:
         acam_rows_file = os.path.join(acam_dir, 'acam_rows.txt')
@@ -1647,97 +2052,92 @@ def convert_model(
 
     with torch.no_grad():
         modules = dict(model.named_modules(remove_duplicate=False))
-        conv2d_layer = None
-        conv2d_name = None
-        linear_layer = None
-        linear_name = None
+        activation_types = (nn.Tanh, nn.Sigmoid, nn.SiLU, nn.ReLU, nn.GELU)
 
-        prev_in_channels=None
-        prev_out_channels=None
-        prev_kernel_size=None
-        prev_padding=None
-        prev_stride=None
-        prev_in_features=None
-        prev_out_features=None
-        for full_name, module in modules.items():
-            if isinstance(module, nn.Conv2d):
-                if conv2d_layer is not None:
-                    new_module, parent_name, name = create_AnalogConv2d(conv2d_layer, noise, g_min, g_max, "identity", use_gce, quant, actbitW, acam_noise, acam_g_min, acam_g_max, std_scale, stuck_fault, stuck_mean,
-                        lut, acam_rows, encode, acam_dir, conv2d_name, acam_finetuned, trainable, digital_slicing, bits_per_cell, export_workload)
-                    setattr(modules[parent_name], name, new_module)
-                    conv2d_layer = None
-                    conv2d_name = None
-                elif linear_layer is not None:
-                    new_module, parent_name, name = create_AnalogLinear(linear_layer, noise, g_min, g_max, "identity", use_gce, quant, actbitW, acam_noise, acam_g_min, acam_g_max, std_scale, stuck_fault, stuck_mean,
-                        lut, acam_rows, encode, acam_dir, linear_name, acam_finetuned, trainable, digital_slicing, bits_per_cell, export_workload)
-                    setattr(modules[parent_name], name, new_module)
-                    linear_layer = None
-                    linear_name = None
+        # Use execution order, not definition order, and ensure activations are paired with the conv/linear
+        ordered_items = _ordered_modules_for_conversion(model, example_inputs)
+        _check_activation_predecessors(ordered_items)
+        n = len(ordered_items)
 
-                conv2d_layer = module
-                conv2d_name = full_name
+        to_delete = set()      # id(activation): fused into the preceding conv/linear -> drop the standalone module
+        conv_adc_acts = set()  # id(activation): kept separate, but serves as a conv/linear ADC (no workload export)
 
-                prev_in_channels=module.in_channels
-                prev_out_channels=module.out_channels
-                prev_kernel_size=module.kernel_size
-                prev_padding=module.padding
-                prev_stride=module.stride
-                prev_in_features=None
-                prev_out_features=None
-            elif isinstance(module, nn.Linear):
-                if conv2d_layer is not None:
-                    new_module, parent_name, name = create_AnalogConv2d(conv2d_layer, noise, g_min, g_max, "identity", use_gce, quant, actbitW, acam_noise, acam_g_min, acam_g_max, std_scale, stuck_fault, stuck_mean,
-                        lut, acam_rows, encode, acam_dir, conv2d_name, acam_finetuned, trainable, digital_slicing, bits_per_cell, export_workload)
-                    setattr(modules[parent_name], name, new_module)
-                    conv2d_layer = None
-                    conv2d_name = None
-                elif linear_layer is not None:
-                    new_module, parent_name, name = create_AnalogLinear(linear_layer, noise, g_min, g_max, "identity", use_gce, quant, actbitW, acam_noise, acam_g_min, acam_g_max, std_scale, stuck_fault, stuck_mean,
-                        lut, acam_rows, encode, acam_dir, linear_name, acam_finetuned, trainable, digital_slicing, bits_per_cell, export_workload)
-                    setattr(modules[parent_name], name, new_module)
-                    linear_layer = None
-                    linear_name = None
+        # ---- Pass 1: convert every conv/linear (and matmul/softmax). Each conv/linear's activation is decided from what immediately follows it at runtime. ----
+        converted = set()
+        for i, (full_name, module) in enumerate(ordered_items):
+            if isinstance(module, (nn.Conv2d, nn.Conv3d, nn.Linear)) and not isinstance(module, (AnalogConv2d, AnalogConv3d, AnalogLinear)):
+                if id(module) in converted:
+                    continue
+                converted.add(id(module))
 
-                linear_layer = module
-                linear_name = full_name
-
-                prev_in_channels=None
-                prev_out_channels=None
-                prev_kernel_size=None
-                prev_padding=None
-                prev_stride=None
-                prev_in_features=module.in_features
-                prev_out_features=module.out_features
-            elif isinstance(module, nn.BatchNorm2d):
-                continue
-            elif isinstance(module, (nn.Tanh, nn.Sigmoid, nn.SiLU, nn.ReLU, nn.GELU)):
-                do_export_workload = False
-                if conv2d_layer is not None:
-                    new_module, parent_name, name = create_AnalogConv2d(conv2d_layer, noise, g_min, g_max, None, use_gce, quant, actbitW, acam_noise, acam_g_min, acam_g_max, std_scale, stuck_fault, stuck_mean,
-                        lut, acam_rows, encode, acam_dir, conv2d_name, acam_finetuned, trainable, digital_slicing, bits_per_cell, export_workload)
-                    setattr(modules[parent_name], name, new_module)
-                    conv2d_layer = None
-                    conv2d_name = None
-                elif linear_layer is not None:
-                    new_module, parent_name, name = create_AnalogLinear(linear_layer, noise, g_min, g_max, None, use_gce, quant, actbitW, acam_noise, acam_g_min, acam_g_max, std_scale, stuck_fault, stuck_mean,
-                        lut, acam_rows, encode, acam_dir, linear_name, acam_finetuned, trainable, digital_slicing, bits_per_cell, export_workload)
-                    setattr(modules[parent_name], name, new_module)
-                    linear_layer = None
-                    linear_name = None
+                nxt = ordered_items[i + 1][1] if i + 1 < n else None
+                nxt2 = ordered_items[i + 2][1] if i + 2 < n else None
+                if isinstance(nxt, activation_types):
+                    if use_gce:
+                        # gce conv/linear cannot host an internal activation; keep it separate.
+                        activation = None
+                        conv_adc_acts.add(id(nxt))
+                    else:
+                        # fuse the activation into this conv/linear and delete the standalone one.
+                        activation = _activation_function_name(nxt)
+                        to_delete.add(id(nxt))
+                elif isinstance(nxt, nn.BatchNorm2d) and isinstance(nxt2, activation_types):
+                    # conv -> bn -> activation: keep the activation separate; conv has no internal activation. This mimics bn fused into conv
+                    activation = None
+                    conv_adc_acts.add(id(nxt2))
                 else:
-                    do_export_workload = True
-                if isinstance(module, nn.Tanh):
-                    activation = "tanh"
-                elif isinstance(module, nn.Sigmoid):
-                    activation = "sigmoid"
-                elif isinstance(module, nn.SiLU):
-                    activation = "silu"
-                elif isinstance(module, nn.ReLU):
-                    activation = "relu"
-                elif isinstance(module, nn.GELU):
-                    activation = "gelu"
+                    # not directly followed by an activation: use an identity ACAM as the ADC.
+                    activation = "identity"
+
+                if isinstance(module, nn.Conv2d):
+                    new_module, parent_name, name = create_AnalogConv2d(module, noise, g_min, g_max, activation, use_gce, quant, actbitW, acam_noise, acam_g_min, acam_g_max, std_scale, stuck_fault, stuck_mean,
+                        lut, acam_rows, encode, acam_dir, full_name, acam_finetuned, trainable, digital_slicing, bits_per_cell, export_workload)
+                elif isinstance(module, nn.Conv3d):
+                    new_module, parent_name, name = create_AnalogConv3d(module, noise, g_min, g_max, activation, use_gce, quant, actbitW, acam_noise, acam_g_min, acam_g_max, std_scale, stuck_fault, stuck_mean,
+                        lut, acam_rows, encode, acam_dir, full_name, acam_finetuned, trainable, digital_slicing, bits_per_cell, export_workload)
+                else:
+                    new_module, parent_name, name = create_AnalogLinear(module, noise, g_min, g_max, activation, use_gce, quant, actbitW, acam_noise, acam_g_min, acam_g_max, std_scale, stuck_fault, stuck_mean,
+                        lut, acam_rows, encode, acam_dir, full_name, acam_finetuned, trainable, digital_slicing, bits_per_cell, export_workload)
+                setattr(modules[parent_name], name, new_module)
+            elif isinstance(module, Matmul):
+                new_module = AnalogMatmul(
+                    use_gce=use_gce, quant=quant, actbitW=actbitW,
+                    acam_noise=acam_noise, acam_g_min=acam_g_min, acam_g_max=acam_g_max,
+                    std_scale=std_scale, stuck_fault=stuck_fault, stuck_mean=stuck_mean,
+                    lut=lut, acam_rows=acam_rows, encode=encode, acam_dir=acam_dir,
+                    layer_name=full_name, acam_finetuned=acam_finetuned, trainable=trainable,
+                    export_workload=export_workload,
+                )
+                parent_name, name = _parent_name(full_name)
+                setattr(modules[parent_name], name, new_module)
+            elif isinstance(module, Softmax):
+                new_module = AnalogSoftmax(
+                    use_gce=use_gce, quant=quant, actbitW=actbitW,
+                    acam_noise=acam_noise, acam_g_min=acam_g_min, acam_g_max=acam_g_max,
+                    std_scale=std_scale, stuck_fault=stuck_fault, stuck_mean=stuck_mean,
+                    lut=lut, acam_rows=acam_rows, encode=encode, acam_dir=acam_dir,
+                    layer_name=full_name, acam_finetuned=acam_finetuned, trainable=trainable,
+                    export_workload=export_workload,
+                )
+                parent_name, name = _parent_name(full_name)
+                setattr(modules[parent_name], name, new_module)
+
+        # ---- Pass 2: handle activations -- delete the fused ones (replace with a pass-through) and convert the rest into AnalogAct. ----
+        handled = set()
+        for full_name, module in ordered_items:
+            if not isinstance(module, activation_types):
+                continue
+            if id(module) in handled:
+                continue
+            handled.add(id(module))
+            parent_name, name = _parent_name(full_name)
+            if id(module) in to_delete:
+                # fused into the preceding conv/linear: make the original call site a no-op.
+                setattr(modules[parent_name], name, nn.Identity())
+            else:
+                # kept as a standalone analog activation. Activations that act as a conv/linear ADC do not export their own workload; truly standalone ones do.
                 new_module = AnalogAct(
-                    activation=activation,
+                    activation=_activation_function_name(module),
                     use_gce=use_gce,
                     quant=quant,
                     actbitW=actbitW,
@@ -1754,80 +2154,9 @@ def convert_model(
                     layer_name=full_name,
                     acam_finetuned=acam_finetuned,
                     trainable=trainable,
-                    export_workload=do_export_workload,
+                    export_workload=(id(module) not in conv_adc_acts),
                 )
-                parent_name, name = _parent_name(full_name)
                 setattr(modules[parent_name], name, new_module)
-            else:
-                if conv2d_layer is not None:
-                    new_module, parent_name, name = create_AnalogConv2d(conv2d_layer, noise, g_min, g_max, None, use_gce, quant, actbitW, acam_noise, acam_g_min, acam_g_max, std_scale, stuck_fault, stuck_mean,
-                        lut, acam_rows, encode, acam_dir, conv2d_name, acam_finetuned, trainable, digital_slicing, bits_per_cell, export_workload)
-                    setattr(modules[parent_name], name, new_module)
-                    conv2d_layer = None
-                    conv2d_name = None
-                elif linear_layer is not None:
-                    new_module, parent_name, name = create_AnalogLinear(linear_layer, noise, g_min, g_max, None, use_gce, quant, actbitW, acam_noise, acam_g_min, acam_g_max, std_scale, stuck_fault, stuck_mean,
-                        lut, acam_rows, encode, acam_dir, linear_name, acam_finetuned, trainable, digital_slicing, bits_per_cell, export_workload)
-                    setattr(modules[parent_name], name, new_module)
-                    linear_layer = None
-                    linear_name = None
-                if isinstance(module, Matmul):
-                    new_module = AnalogMatmul(
-                        use_gce=use_gce,
-                        quant=quant,
-                        actbitW=actbitW,
-                        acam_noise=acam_noise,
-                        acam_g_min=acam_g_min,
-                        acam_g_max=acam_g_max,
-                        std_scale=std_scale,
-                        stuck_fault=stuck_fault,
-                        stuck_mean=stuck_mean,
-                        lut=lut,
-                        acam_rows=acam_rows,
-                        encode=encode,
-                        acam_dir=acam_dir,
-                        layer_name=full_name,
-                        acam_finetuned=acam_finetuned,
-                        trainable=trainable,
-                        export_workload=export_workload,
-                    )
-                    parent_name, name = _parent_name(full_name)
-                    setattr(modules[parent_name], name, new_module)
-                elif isinstance(module, Softmax):
-                    new_module = AnalogSoftmax(
-                        use_gce=use_gce,
-                        quant=quant,
-                        actbitW=actbitW,
-                        acam_noise=acam_noise,
-                        acam_g_min=acam_g_min,
-                        acam_g_max=acam_g_max,
-                        std_scale=std_scale,
-                        stuck_fault=stuck_fault,
-                        stuck_mean=stuck_mean,
-                        lut=lut,
-                        acam_rows=acam_rows,
-                        encode=encode,
-                        acam_dir=acam_dir,
-                        layer_name=full_name,
-                        acam_finetuned=acam_finetuned,
-                        trainable=trainable,
-                        export_workload=export_workload,
-                    )
-                    parent_name, name = _parent_name(full_name)
-                    setattr(modules[parent_name], name, new_module)
-
-        if conv2d_layer is not None:
-            new_module, parent_name, name = create_AnalogConv2d(conv2d_layer, noise, g_min, g_max, "identity", use_gce, quant, actbitW, acam_noise, acam_g_min, acam_g_max, std_scale, stuck_fault, stuck_mean,
-                lut, acam_rows, encode, acam_dir, conv2d_name, acam_finetuned, trainable, digital_slicing, bits_per_cell, export_workload)
-            setattr(modules[parent_name], name, new_module)
-            conv2d_layer = None
-            conv2d_name = None
-        elif linear_layer is not None:
-            new_module, parent_name, name = create_AnalogLinear(linear_layer, noise, g_min, g_max, "identity", use_gce, quant, actbitW, acam_noise, acam_g_min, acam_g_max, std_scale, stuck_fault, stuck_mean,
-                lut, acam_rows, encode, acam_dir, linear_name, acam_finetuned, trainable, digital_slicing, bits_per_cell, export_workload)
-            setattr(modules[parent_name], name, new_module)
-            linear_layer = None
-            linear_name = None
 
     return model
 

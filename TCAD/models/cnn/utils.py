@@ -16,9 +16,12 @@
 
 import time
 from enum import Enum
+from tqdm import tqdm
 
 import torch
 import torch.distributed as dist
+
+from .coco.retinanet import evaluate
 
 
 # type of meter
@@ -206,3 +209,33 @@ def accuracy_cnn(output, target, topk=(1,)):
             correct_k = correct[:k].reshape(-1).float().sum(0, keepdim=True)
             res.append(correct_k.mul_(100.0 / batch_size))
         return res
+
+
+# validate function for coco
+def evaluate_yolo(model, loader, post_process, metric, to_metrics_format, device):
+    model.eval()
+    metric.reset()
+    with torch.no_grad():
+        for _, images, targets, _, _ in tqdm(loader, desc="Evaluating"):
+            targets += 1
+            H, W = images.shape[2:]
+            predicts = post_process(model(images.to(device)), image_size=[W, H])
+            metric(
+                [to_metrics_format(p) for p in predicts],
+                [to_metrics_format(t) for t in targets.to(device)],
+            )
+    print({
+        "PyCOCO/AP @ .5:.95": metric.compute()["map"].item(),
+        "PyCOCO/AP @ .5": metric.compute()["map_50"].item(),
+    })
+
+
+# validate function for coco
+def evaluate_retinanet(model, data_loader_val, device):
+    model.eval()
+    print("Evaluating analog RetinaNet on COCO val")
+    coco_evaluator = evaluate(model, data_loader_val, device=device)
+    mAP = coco_evaluator.coco_eval["bbox"].stats[0]
+
+    print("")
+    print(f"mAP (0.50:0.95) = {100*mAP:.4f}%")

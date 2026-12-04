@@ -1,0 +1,1 @@
+{"normalize": "per_feature", "sample_rate": 16000, "window_size": 0.02, "window_stride": 0.01, "window": "hann", "features": 80, "n_fft": 512, "frame_splicing": 3, "dither": 1e-05, "feat_type": "logfbank", "normalize_transcripts": true, "trim_silence": true, "pad_to": 0}
